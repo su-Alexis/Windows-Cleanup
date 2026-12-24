@@ -326,6 +326,7 @@ goto :eof
 :: cleaned when its last folder is named Temp or Tmp. Anything else - a custom
 :: scratch folder, a per-session \Temp\2 - is left alone. %LOCALAPPDATA%\Temp
 :: is its own target and is cleaned either way.
+if not defined TEMP goto :eof
 set "_T=%TEMP%"
 if "%_T:~-1%"=="\" set "_T=%_T:~0,-1%"
 set "_TL="
@@ -350,16 +351,19 @@ if "%_CD:~3%"=="" (
     call :Log "  REFUSED (drive root): %_CD%"
     goto :eof
 )
+if not exist "%_CD%\" goto :eof
 :: A folder can be a link to somewhere else entirely, and any program can turn
 :: one of your own temp folders into one. This runs as administrator, so a link
 :: is refused: the target itself, or any folder above it inside your profile.
 set "_LP=%_CD%"
 :LinkWalk
-set "_LA="
+:: The dash keeps _LA defined: replacing text in an empty variable leaves cmd
+:: with a line it cannot parse, and the whole script stops there.
+set "_LA=-"
 set "_LN="
-for %%L in ("%_LP%") do set "_LA=%%~aL"
+for %%L in ("%_LP%") do set "_LA=-%%~aL"
 for %%L in ("%_LP%") do set "_LN=%%~dpL"
-if defined _LA if not "%_LA:l=%"=="%_LA%" (
+if not "%_LA:l=%"=="%_LA%" (
     call :Log "  REFUSED (a link, not a real folder): %_LP%"
     goto :eof
 )
@@ -374,7 +378,6 @@ for %%X in ("%SystemRoot%" "%SystemRoot%\System32" "%SystemDrive%\Users" "%Progr
         goto :eof
     )
 )
-if not exist "%_CD%\" goto :eof
 :: Skip folders already handled this pass (%TEMP% and %LOCALAPPDATA%\Temp are often one folder)
 set "_KEY=%_CD:\=_%"
 set "_KEY=%_KEY::=%"
@@ -386,8 +389,8 @@ if defined DRYRUN (
     powershell -NoProfile -Command "$i=@(Get-ChildItem -LiteralPath $env:_CD -Recurse -Force -File -EA SilentlyContinue); $s=0; foreach($f in $i){$s+=$f.Length}; Add-Content -LiteralPath $env:TALLY -Value $s; $r='     {0,-28}{1,10:N1} MB{2,8} files' -f $env:_LBL, ($s/1MB), $i.Count; Add-Content -LiteralPath $env:ROWS -Value $r" >nul 2>&1
     goto :eof
 )
-:: No /s on del: it would walk into any link inside the folder and delete what
-:: that points at. rd /s takes the subfolders, and removes a link as a link.
+:: del takes the loose files. rd /s takes the subfolders, and removes a link
+:: inside them as a link, leaving what it points at alone.
 :: /a and the second loop are for hidden files and folders, which plain del and
 :: for /d both skip. The first loop stays for names dir cannot pass on intact.
 del /a /f /q "%_CD%\*" >nul 2>&1
