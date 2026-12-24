@@ -49,12 +49,15 @@ without changing anything.
 
 **Downloads are never touched unless you explicitly pick `[5]`**, and even then
 only files older than the cutoff, and they go to the **Recycle Bin** rather than
-being deleted outright — so that choice is recoverable.
+being deleted outright — so that choice is recoverable. Windows deletes for good what
+does not fit in the bin, so files that do not fit are left where they are. So is
+everything when the bin is switched off or Downloads is not on a local disk.
 
 Option `[1]` empties the Recycle Bin for good. That is not recoverable, which is
 why it is spelled out on the menu rather than hidden in a summary.
 
-Option `[4]` force-closes applications. Unsaved work in them is lost. If the
+Option `[4]` force-closes applications, but only those the scan listed that are still
+not responding. Unsaved work in them is lost. If the
 script cannot read an answer to that prompt, it **leaves the applications
 running** rather than guessing — that is the safe side of the question.
 
@@ -75,7 +78,11 @@ The same fixed list is used twice, once to measure and once to clean. Only the
 | Thumbnail/icon cache | `*cache_*.db` in `%LOCALAPPDATA%\Microsoft\Windows\Explorer` |
 
 It also flushes the DNS cache and starts Windows' idle-maintenance tasks in the
-background. Disk Cleanup runs with the handlers you tick in its own list.
+background. Disk Cleanup runs with the handlers you tick in its own list. Five start
+unticked: your Downloads folder, the Recycle Bin (handled separately), `Previous
+Installations` (Windows.old, your way back to the old version), `Windows ESD
+installation files` (what "Reset this PC" uses) and `User file versions` (File
+History's copies of your files).
 
 ### Guards
 
@@ -86,14 +93,20 @@ background. Disk Cleanup runs with the handlers you tick in its own list.
 - **The delete routine refuses** an empty path, a drive root, and the Windows,
   System32, Users, Program Files, ProgramData, profile, AppData and LocalAppData
   folders themselves, in case an environment variable ever resolves to one of them.
+- **Links are refused.** Any program can turn one of your own temp folders into a link
+  to somewhere else, and this runs as administrator. If a target, or a folder above it
+  inside your profile, is a link, it is logged as `REFUSED`. Links inside a target are
+  removed as links; what they point at is left alone.
+- **It does not run from a temp folder**, which is where Windows puts it if you open it
+  straight from a .zip. It would delete itself half way through.
 - Browser profiles are not on the target list, so bookmarks, passwords and history
   are not touched. If a browser is running, the scan warns you because `%TEMP%` can
   hold an in-progress download.
 
 ## What it writes
 
-A `cleanup.log` beside the script, trimmed to its last 300 lines on each run so it
-does not grow without bound. Its working files are also created beside the script
+A `cleanup.log` beside the script, trimmed to its last 300 lines once it passes
+512 KB. Its working files are also created beside the script
 and removed as it goes.
 
 Because every path it uses is relative to the script's own folder, you can keep a

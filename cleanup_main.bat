@@ -2,6 +2,11 @@
 setlocal EnableExtensions
 title Windows Cleanup
 
+:: cmd looks in the current folder before System32, so a planted powershell.exe
+:: or taskkill.exe there would be run instead of the real one, as administrator.
+:: This variable switches that lookup off.
+set "NoDefaultCurrentDirectoryInExePath=1"
+
 :: ============================================================
 ::  cleanup.bat - scan, choose, then clean.
 ::
@@ -18,17 +23,34 @@ title Windows Cleanup
 :: BEFORE the if block, because cmd expands %...% for a whole block at once.
 set "PSSELF=%~f0"
 set "PSSELF=%PSSELF:'=''%"
-net session >nul 2>&1
+:: fltmc rather than "net session": that one also fails when the Server service
+:: is off, and then the elevated copy relaunches itself forever.
+fltmc >nul 2>&1
 if errorlevel 1 (
     echo Requesting administrator privileges...
     powershell -NoProfile -Command "Start-Process -FilePath '%PSSELF%' -Verb RunAs"
     exit /b
 )
 
+:: Opened straight from a .zip, the script runs from a temporary folder, which
+:: is what it deletes. It would remove itself half way through.
+set "SELFDIR=%~dp0"
+powershell -NoProfile -Command "$me = $env:SELFDIR; foreach ($t in @($env:TEMP, ($env:LOCALAPPDATA + '\Temp'), ($env:SystemRoot + '\Temp'))) { if ($t -and $me.StartsWith($t.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) { exit 1 } }; if ($me -like '*\AppData\Local\Temp\*') { exit 1 }; exit 0"
+if errorlevel 1 (
+    echo.
+    echo   This script is running from a temporary folder, probably because it
+    echo   was opened from inside a .zip. That folder is one of the things it
+    echo   deletes. Copy it somewhere else, such as the Desktop, and run it
+    echo   from there. Nothing was changed.
+    echo.
+    pause
+    exit /b
+)
+
 set "LOG=%~dp0cleanup.log"
 :: Keep the log from growing without bound - trim to the last 300 lines past 512 KB
 for %%L in ("%LOG%") do if %%~zL GTR 524288 (
-    powershell -NoProfile -Command "$p='%LOG%'; Get-Content -LiteralPath $p -Tail 300 | Set-Content -LiteralPath ($p + '.tmp'); Move-Item -LiteralPath ($p + '.tmp') -Destination $p -Force" >nul 2>&1
+    powershell -NoProfile -Command "$p=$env:LOG; Get-Content -LiteralPath $p -Tail 300 | Set-Content -LiteralPath ($p + '.tmp'); Move-Item -LiteralPath ($p + '.tmp') -Destination $p -Force" >nul 2>&1
 )
 
 set "PF86=%ProgramFiles(x86)%"
@@ -41,16 +63,21 @@ set "TALLY=%~dp0.clnp_tally.tmp"
 set "ROWS=%~dp0.clnp_rows.tmp"
 set "HUNG=%~dp0.clnp_hung.tmp"
 set "HUNGCOUNT=0"
+set "HUNGINFO=0 0"
+set "HUNGPIDS=0"
 set "DAYS=90"
 
 :: Disk Cleanup handlers that start UNTICKED. Everything else starts ticked.
 :: You get a screen to toggle any of them before Disk Cleanup runs.
-::   DownloadsFolder deletes your ENTIRE Downloads folder, not just old files,
-::   which is why it is the one left off by default.
+:: These start unticked because what they delete does not come back:
+::   DownloadsFolder         your ENTIRE Downloads folder, not just old files
+::   Previous Installations  Windows.old, so no going back to the old version
+::   Windows ESD ...         what "Reset this PC" reinstalls Windows from
+::   User file versions      File History's older copies of your own files
 :: "Recycle Bin" is here because this script empties bins itself, honouring
 :: your C:-only / all-drives choice. cleanmgr would ignore that and empty
 :: every drive. Leave it unticked unless you want that.
-set "CMGR_SKIP=DownloadsFolder;Recycle Bin"
+set "CMGR_SKIP=DownloadsFolder;Recycle Bin;Previous Installations;Windows ESD installation files;User file versions"
 
 
 echo.
@@ -195,10 +222,16 @@ goto :Finish
 
 :DoDownloads
 echo   Checking Downloads...
-for /f "usebackq delims=" %%D in (`powershell -NoProfile -Command "$cut=(Get-Date).AddDays(-[int]$env:DAYS); $b=0; $n=0; foreach ($f in @(Get-ChildItem ($env:USERPROFILE+'\Downloads') -Force -File -EA SilentlyContinue)) { if ($f.LastWriteTime -lt $cut) { $b+=$f.Length; $n++ } }; '{0} files, {1:N1} GB' -f $n, ($b/1GB)"`) do set "DLINFO=%%D"
+call :FindDownloads
+if "%DLROOM%"=="0" (
+    call :Log "Downloads left alone - Windows would delete the files for good there instead of recycling them."
+    goto :DoClean
+)
+for /f "usebackq delims=" %%D in (`powershell -NoProfile -Command "$cut=(Get-Date).AddDays(-[int]$env:DAYS); $b=0; $n=0; foreach ($f in @(Get-ChildItem -LiteralPath $env:DLDIR -Force -File -EA SilentlyContinue)) { if ($f.LastWriteTime -lt $cut) { $b+=$f.Length; $n++ } }; '{0} files, {1:N1} GB' -f $n, ($b/1GB)"`) do set "DLINFO=%%D"
 echo.
 echo   Downloads older than %DAYS% days: %DLINFO%
 echo   These go to the Recycle Bin, so you can restore them afterwards.
+echo   Anything that does not fit in the bin is left where it is.
 echo.
 set "CONFIRM="
 set /p "CONFIRM=  Type DELETE to confirm, or press Enter to skip: "
@@ -293,6 +326,7 @@ goto :eof
 :: cleaned when its last folder is named Temp or Tmp. Anything else - a custom
 :: scratch folder, a per-session \Temp\2 - is left alone. %LOCALAPPDATA%\Temp
 :: is its own target and is cleaned either way.
+if not defined TEMP goto :eof
 set "_T=%TEMP%"
 if "%_T:~-1%"=="\" set "_T=%_T:~0,-1%"
 set "_TL="
@@ -317,13 +351,33 @@ if "%_CD:~3%"=="" (
     call :Log "  REFUSED (drive root): %_CD%"
     goto :eof
 )
+if not exist "%_CD%\" goto :eof
+:: A folder can be a link to somewhere else entirely, and any program can turn
+:: one of your own temp folders into one. This runs as administrator, so a link
+:: is refused: the target itself, or any folder above it inside your profile.
+set "_LP=%_CD%"
+:LinkWalk
+:: The dash keeps _LA defined: replacing text in an empty variable leaves cmd
+:: with a line it cannot parse, and the whole script stops there.
+set "_LA=-"
+set "_LN="
+for %%L in ("%_LP%") do set "_LA=-%%~aL"
+for %%L in ("%_LP%") do set "_LN=%%~dpL"
+if not "%_LA:l=%"=="%_LA%" (
+    call :Log "  REFUSED (a link, not a real folder): %_LP%"
+    goto :eof
+)
+if not defined _LN goto :LinkDone
+set "_LP=%_LN:~0,-1%"
+if "%_LP:~2%"=="" goto :LinkDone
+if /i not "%_LP%"=="%USERPROFILE%" goto :LinkWalk
+:LinkDone
 for %%X in ("%SystemRoot%" "%SystemRoot%\System32" "%SystemDrive%\Users" "%ProgramFiles%" "%PF86%" "%ProgramData%" "%USERPROFILE%" "%LOCALAPPDATA%" "%APPDATA%") do (
     if /i "%_CD%"=="%%~fX" (
         call :Log "  REFUSED (protected): %_CD%"
         goto :eof
     )
 )
-if not exist "%_CD%\" goto :eof
 :: Skip folders already handled this pass (%TEMP% and %LOCALAPPDATA%\Temp are often one folder)
 set "_KEY=%_CD:\=_%"
 set "_KEY=%_KEY::=%"
@@ -332,11 +386,16 @@ if defined _SEEN%PASS%%_KEY% goto :eof
 set "_SEEN%PASS%%_KEY%=1"
 
 if defined DRYRUN (
-    powershell -NoProfile -Command "$i=@(Get-ChildItem -LiteralPath '%_CD%' -Recurse -Force -File -EA SilentlyContinue); $s=0; foreach($f in $i){$s+=$f.Length}; Add-Content -LiteralPath $env:TALLY -Value $s; $r='     {0,-28}{1,10:N1} MB{2,8} files' -f $env:_LBL, ($s/1MB), $i.Count; Add-Content -LiteralPath $env:ROWS -Value $r" >nul 2>&1
+    powershell -NoProfile -Command "$i=@(Get-ChildItem -LiteralPath $env:_CD -Recurse -Force -File -EA SilentlyContinue); $s=0; foreach($f in $i){$s+=$f.Length}; Add-Content -LiteralPath $env:TALLY -Value $s; $r='     {0,-28}{1,10:N1} MB{2,8} files' -f $env:_LBL, ($s/1MB), $i.Count; Add-Content -LiteralPath $env:ROWS -Value $r" >nul 2>&1
     goto :eof
 )
-del /s /f /q "%_CD%\*.*" >nul 2>&1
+:: del takes the loose files. rd /s takes the subfolders, and removes a link
+:: inside them as a link, leaving what it points at alone.
+:: /a and the second loop are for hidden files and folders, which plain del and
+:: for /d both skip. The first loop stays for names dir cannot pass on intact.
+del /a /f /q "%_CD%\*" >nul 2>&1
 for /d %%D in ("%_CD%\*") do rd /s /q "%%~fD" >nul 2>&1
+for /f "usebackq eol=| delims=" %%D in (`dir /b /ad "%_CD%" 2^>nul`) do rd /s /q "%_CD%\%%D" >nul 2>&1
 call :Log "  cleaned: %_CD%"
 goto :eof
 
@@ -418,7 +477,7 @@ goto :eof
 :CmgrChoose
 :: Interactive tick list. Writes the selection to Disk Cleanup profile 65.
 :: Exit code 2 means skip Disk Cleanup altogether.
-powershell -NoProfile -Command "$base='HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\VolumeCaches'; $names=@(); foreach ($k in Get-ChildItem $base -EA SilentlyContinue) { $names += $k.PSChildName }; [Array]::Sort($names); $skip=@($env:CMGR_SKIP -split ';'); $state=@{}; foreach ($n in $names) { $state[$n] = (-not ($skip -contains $n)) }; $risky=@{}; $risky['DownloadsFolder']='deletes your ENTIRE Downloads folder'; $risky['Recycle Bin']='leave OFF - this script empties bins per your scope'; $risky['Previous Installations']='removes Windows.old, no rollback'; $risky['Windows ESD installation files']='breaks Reset this PC without media'; while ($true) { Clear-Host; Write-Host ''; Write-Host '   DISK CLEANUP - tick what you want removed'; Write-Host '   ---------------------------------------------------------------'; for ($i=0; $i -lt $names.Count; $i++) { $n=$names[$i]; $m='[ ]'; if ($state[$n]) { $m='[X]' }; $note=''; if ($risky.ContainsKey($n)) { $note='   ** ' + $risky[$n] }; Write-Host ('   {0,2} {1} {2}{3}' -f ($i+1), $m, $n, $note) }; Write-Host ''; Write-Host '   numbers = toggle (e.g. 3 or 3,7,12)   A = all on   N = all off   D = defaults'; Write-Host '   S = skip Disk Cleanup entirely'; Write-Host ''; $in=Read-Host '   Press ENTER to run Disk Cleanup with the ticked items, or type a choice'; $t=$in.Trim(); if ($t -eq '') { break }; if ($t -eq 'S' -or $t -eq 's') { exit 2 }; if ($t -eq 'A' -or $t -eq 'a') { foreach ($n in $names) { $state[$n]=$true }; continue }; if ($t -eq 'N' -or $t -eq 'n') { foreach ($n in $names) { $state[$n]=$false }; continue }; if ($t -eq 'D' -or $t -eq 'd') { foreach ($n in $names) { $state[$n] = (-not ($skip -contains $n)) }; continue }; foreach ($part in ($t -split '[,\s]+')) { $num=0; if ([int]::TryParse($part, [ref]$num)) { if ($num -ge 1 -and $num -le $names.Count) { $key=$names[$num-1]; $state[$key] = (-not $state[$key]) } } } }; $on=0; $off=0; try { foreach ($n in $names) { $v=0; if ($state[$n]) { $v=2 }; $null=New-ItemProperty -Path ($base + '\' + $n) -Name StateFlags0065 -Value $v -PropertyType DWord -Force -EA Stop; if ($v -eq 2) { $on++ } else { $off++ } }; Write-Host ('   {0} handlers ticked, {1} left off' -f $on, $off) } catch { Write-Host ('   could not save Disk Cleanup options: ' + $_.Exception.Message); exit 2 }; exit 0"
+powershell -NoProfile -Command "$base='HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\VolumeCaches'; $names=@(); foreach ($k in Get-ChildItem $base -EA SilentlyContinue) { $names += $k.PSChildName }; [Array]::Sort($names); $skip=@($env:CMGR_SKIP -split ';'); $state=@{}; foreach ($n in $names) { $state[$n] = (-not ($skip -contains $n)) }; $risky=@{}; $risky['DownloadsFolder']='deletes your ENTIRE Downloads folder'; $risky['Recycle Bin']='leave OFF - this script empties bins per your scope'; $risky['Previous Installations']='removes Windows.old, no rollback'; $risky['Windows ESD installation files']='breaks Reset this PC without media'; $risky['User file versions']='deletes File History copies of your files'; while ($true) { Clear-Host; Write-Host ''; Write-Host '   DISK CLEANUP - tick what you want removed'; Write-Host '   ---------------------------------------------------------------'; for ($i=0; $i -lt $names.Count; $i++) { $n=$names[$i]; $m='[ ]'; if ($state[$n]) { $m='[X]' }; $note=''; if ($risky.ContainsKey($n)) { $note='   ** ' + $risky[$n] }; Write-Host ('   {0,2} {1} {2}{3}' -f ($i+1), $m, $n, $note) }; Write-Host ''; Write-Host '   numbers = toggle (e.g. 3 or 3,7,12)   A = all on   N = all off   D = defaults'; Write-Host '   S = skip Disk Cleanup entirely'; Write-Host ''; $in=Read-Host '   Press ENTER to run Disk Cleanup with the ticked items, or type a choice'; $t=$in.Trim(); if ($t -eq '') { break }; if ($t -eq 'S' -or $t -eq 's') { exit 2 }; if ($t -eq 'A' -or $t -eq 'a') { foreach ($n in $names) { $state[$n]=$true }; continue }; if ($t -eq 'N' -or $t -eq 'n') { foreach ($n in $names) { $state[$n]=$false }; continue }; if ($t -eq 'D' -or $t -eq 'd') { foreach ($n in $names) { $state[$n] = (-not ($skip -contains $n)) }; continue }; foreach ($part in ($t -split '[,\s]+')) { $num=0; if ([int]::TryParse($part, [ref]$num)) { if ($num -ge 1 -and $num -le $names.Count) { $key=$names[$num-1]; $state[$key] = (-not $state[$key]) } } } }; $on=0; $off=0; try { foreach ($n in $names) { $v=0; if ($state[$n]) { $v=2 }; $null=New-ItemProperty -Path ($base + '\' + $n) -Name StateFlags0065 -Value $v -PropertyType DWord -Force -EA Stop; if ($v -eq 2) { $on++ } else { $off++ } }; Write-Host ('   {0} handlers ticked, {1} left off' -f $on, $off) } catch { Write-Host ('   could not save Disk Cleanup options: ' + $_.Exception.Message); exit 2 }; exit 0"
 if errorlevel 2 set "SKIPCMGR=1"
 goto :eof
 
@@ -431,23 +490,41 @@ goto :eof
 for /f "usebackq delims=" %%B in (`powershell -NoProfile -Command "$ds=@($env:BINDRIVES.Trim() -split '\s+'); $done=@(); $skip=@(); foreach ($d in $ds) { if ($d -ne '') { try { Clear-RecycleBin -DriveLetter $d -Force -ErrorAction Stop; $done += $d } catch [System.ComponentModel.Win32Exception] { $done += $d } catch { $skip += $d } } }; if ($done.Count) { '  Recycle Bin permanently emptied on: ' + ($done -join ', ') }; if ($skip.Count) { '  No Recycle Bin on: ' + ($skip -join ', ') }; if (-not $done.Count -and -not $skip.Count) { '  Recycle Bin: no drives in scope' }"`) do call :Log "%%B"
 goto :eof
 
+:FindDownloads
+:: DLDIR  = where Downloads really is (it can be moved in its Properties).
+:: DLROOM = how many bytes its Recycle Bin holds. A file that does not fit is
+:: deleted for good by Windows, without a word, and so is everything when the
+:: bin is switched off or the folder is not on a local disk. 0 means do not
+:: touch it. No size on record: assume 5% of the drive, the low end of what
+:: Windows picks.
+set "DLDIR=%USERPROFILE%\Downloads"
+set "DLROOM=0"
+for /f "usebackq delims=" %%D in (`powershell -NoProfile -Command "$k='HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders'; $d=(Get-ItemProperty -Path $k -EA SilentlyContinue).'{374DE290-123F-4565-9164-39C4925E467B}'; if ($d) { [Environment]::ExpandEnvironmentVariables($d) } else { $env:DLDIR }"`) do set "DLDIR=%%D"
+for /f "usebackq delims=" %%D in (`powershell -NoProfile -Command "$room=0; try { $v=Get-CimInstance Win32_Volume -EA Stop | Where-Object { $_.DriveLetter -eq $env:DLDIR.Substring(0,2) }; if ($v -and $v.DriveType -eq 3) { $g=([regex]'\{[^}]+\}').Match($v.DeviceID).Value; $q=Get-ItemProperty -Path ('HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume\'+$g) -EA SilentlyContinue; if ($q.NukeOnDelete -ne 1) { if ($q.MaxCapacity) { $room=[int64]$q.MaxCapacity*1MB } else { $room=[int64]($v.Capacity*0.05) } } } } catch {}; $room"`) do set "DLROOM=%%D"
+goto :eof
+
 :CleanDownloads
 :: Sends old Downloads to the Recycle Bin rather than deleting outright,
-:: so a mistake here is recoverable.
-for /f "usebackq delims=" %%D in (`powershell -NoProfile -Command "Add-Type -AssemblyName Microsoft.VisualBasic; $cut=(Get-Date).AddDays(-[int]$env:DAYS); $n=0; $b=0; foreach ($f in @(Get-ChildItem ($env:USERPROFILE+'\Downloads') -Force -File -EA SilentlyContinue)) { if ($f.LastWriteTime -lt $cut) { try { $sz=$f.Length; [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($f.FullName,'OnlyErrorDialogs','SendToRecycleBin'); $n++; $b+=$sz } catch {} } }; '  Downloads: {0} files ({1:N1} GB) sent to Recycle Bin' -f $n, ($b/1GB)"`) do call :Log "%%D"
+:: so a mistake here is recoverable. Stops short of filling the bin, because
+:: past that point Windows deletes for good.
+for /f "usebackq delims=" %%D in (`powershell -NoProfile -Command "Add-Type -AssemblyName Microsoft.VisualBasic; $cut=(Get-Date).AddDays(-[int]$env:DAYS); $room=[int64]$env:DLROOM; $n=0; $b=0; $big=0; foreach ($f in @(Get-ChildItem -LiteralPath $env:DLDIR -Force -File -EA SilentlyContinue)) { if ($f.LastWriteTime -lt $cut) { $sz=$f.Length; if ($b+$sz -gt $room) { $big++; continue }; try { [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($f.FullName,'OnlyErrorDialogs','SendToRecycleBin'); $n++; $b+=$sz } catch {} } }; '  Downloads: {0} files ({1:N1} GB) sent to Recycle Bin' -f $n, ($b/1GB); if ($big) { '  Downloads: {0} files left in place, too big for the Recycle Bin' -f $big }"`) do call :Log "%%D"
 goto :eof
 
 
 :ScanHung
 :: A process only has a meaningful Responding value if it owns a window,
 :: so background services are never counted as hung.
-for /f "usebackq delims=" %%H in (`powershell -NoProfile -Command "$h=@(); foreach ($p in Get-Process) { try { if ($p.MainWindowHandle -ne 0 -and -not $p.Responding) { $h += $p } } catch {} }; $o=@(); foreach ($p in $h) { $o += '     {0,-28}PID {1}' -f $p.ProcessName, $p.Id }; if ($o.Count -eq 0) { $o = @('     none - everything is responding') }; Set-Content -LiteralPath $env:HUNG -Value $o; $h.Count"`) do set "HUNGCOUNT=%%H"
+for /f "usebackq delims=" %%H in (`powershell -NoProfile -Command "$h=@(); foreach ($p in Get-Process) { try { if ($p.MainWindowHandle -ne 0 -and -not $p.Responding) { $h += $p } } catch {} }; $o=@(); foreach ($p in $h) { $o += '     {0,-28}PID {1}' -f $p.ProcessName, $p.Id }; $ids = '0'; if ($h.Count) { $ids = @($h | ForEach-Object { $_.Id }) -join ',' }; if ($o.Count -eq 0) { $o = @('     none - everything is responding') }; Set-Content -LiteralPath $env:HUNG -Value $o; '{0} {1}' -f $h.Count, $ids"`) do set "HUNGINFO=%%H"
+for /f "tokens=1" %%H in ("%HUNGINFO%") do set "HUNGCOUNT=%%H"
+for /f "tokens=2" %%H in ("%HUNGINFO%") do set "HUNGPIDS=%%H"
 goto :eof
 
 :KillHung
 :: Never touches core OS processes. Explorer is allowed but restarted,
 :: since a hung shell is one of the main reasons to run this.
-for /f "usebackq delims=" %%K in (`powershell -NoProfile -Command "$crit=@('System','Idle','Registry','smss','csrss','wininit','winlogon','services','lsass','dwm','fontdrvhost','LogonUI','Memory Compression'); $killed=@(); $shell=$false; foreach ($p in Get-Process) { try { if ($p.MainWindowHandle -ne 0 -and -not $p.Responding) { if ($crit -contains $p.ProcessName) { continue }; $n=$p.ProcessName; Stop-Process -Id $p.Id -Force -EA Stop; $killed += $n; if ($n -eq 'explorer') { $shell=$true } } } catch {} }; if ($shell) { Start-Process explorer.exe }; if ($killed.Count) { '  closed {0}: {1}' -f $killed.Count, ($killed -join ', ') } else { '  nothing could be closed' }"`) do call :Log "%%K"
+:: Only closes what the list on screen showed, and only if it is still hung: an
+:: app that froze a moment ago was never confirmed, and may be saving a file.
+for /f "usebackq delims=" %%K in (`powershell -NoProfile -Command "$crit=@('System','Idle','Registry','smss','csrss','wininit','winlogon','services','lsass','dwm','fontdrvhost','LogonUI','Memory Compression'); $ids=@($env:HUNGPIDS -split ','); $killed=@(); $shell=$false; foreach ($p in Get-Process) { try { if ($ids -contains [string]$p.Id -and $p.MainWindowHandle -ne 0 -and -not $p.Responding) { if ($crit -contains $p.ProcessName) { continue }; $n=$p.ProcessName; Stop-Process -Id $p.Id -Force -EA Stop; $killed += $n; if ($n -eq 'explorer') { $shell=$true } } } catch {} }; if ($shell) { Start-Process explorer.exe }; if ($killed.Count) { '  closed {0}: {1}' -f $killed.Count, ($killed -join ', ') } else { '  nothing could be closed' }"`) do call :Log "%%K"
 goto :eof
 
 :CheckBrowsers
